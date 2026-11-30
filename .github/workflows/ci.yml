@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests (including no-built-in-environment guard)
+        run: python -m unittest discover -s tests -v
+      - name: Shell syntax
+        run: bash -n deploy.sh
+      - name: Frontend JS syntax
+        run: node --check web/app.js
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No credentials in history
+        run: |
+          set -euo pipefail
+          pattern='ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|gho_[A-Za-z0-9]{36}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|gcpai_[0-9a-f]{12}_[A-Za-z0-9_-]{43}'
+          if git log -p --all --no-color | grep -nE -- "$pattern"; then
+            echo "::error::credential-like string found in git history"; exit 1
+          fi
+          echo "no credential-like strings in history"
