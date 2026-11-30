@@ -103,6 +103,13 @@ class CapsApiError(Exception):
         self.message = message
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses 3xx redirects so a misconfigured upstream URL can never redirect the BFF to internal IPs."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Upstream redirect blocked (HTTP {code})", headers, fp)
+
+
 class CapsApiClient:
     def __init__(
         self,
@@ -118,6 +125,10 @@ class CapsApiClient:
         self.max_retries = max_retries
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ssl_ctx),
+            _NoRedirectHandler(),
+        )
         self.tracer = TraceRecorder()
 
     @property
@@ -217,14 +228,13 @@ class CapsApiClient:
             req_headers["Content-Type"] = "application/json"
 
         url = self.base_url + path + query
-        use_ssl = self._ssl_ctx if url.startswith("https://") else None
         started = time.monotonic()
         path_qs = path + query
 
         for attempt in range(self.max_retries + 1):
             req = urllib.request.Request(url, data=payload, headers=req_headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout, context=use_ssl) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:  # nosec B310
                     raw = resp.read().decode("utf-8")
                     data = json.loads(raw) if raw else {}
                     self._trace(method=method, path_qs=path_qs, body=body, status=resp.status,
@@ -325,8 +335,7 @@ class CapsApiClient:
             "User-Agent": "gcp-ai-usage-caps-dashboard/1.0"}, method="GET")
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout, 120),
-                                        context=self._ssl_ctx if url.startswith("https://") else None) as resp:
+            with self._opener.open(req, timeout=max(self.timeout, 120)) as resp:  # nosec B310
                 body = resp.read().decode("utf-8")
                 headers = {k: v for k, v in resp.headers.items()
                            if k.lower().startswith("x-usage-export") or k.lower() == "x-data-refreshed-at"}

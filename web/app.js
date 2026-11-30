@@ -55,7 +55,7 @@
     models: ['모델 통제', '모델 거버넌스', 'Org Policy 모델 접근 제어와 모델별 예산 규칙 — 모든 변경은 Dry-run 영향 미리보기 후 적용'],
     policies: ['정책 · 안전장치', '정책 & 안전 게이트', '전역 지출 한도, 프로젝트 하드캡, IAM Deny 집행 전 안전 게이트 G1–G7'],
     audit: ['컴플라이언스', '감사 & 위반', '모델 규칙 위반 이벤트와 모든 거버넌스 변경의 감사 로그'],
-    ledger: ['Caps API v1.4.5 · 원장형 수집', '사용량 원장', 'UTC 시간·일 버킷 × 차원(사용자 · 모델 · 리전 · 클라이언트 · 앱 · 에이전트) — 모달리티별 토큰, SKU별 정가 비용, 일별 JSONL'],
+    ledger: ['Caps API v1.4.6 · 원장형 수집', '사용량 원장', 'UTC 시간·일 버킷 × 차원(사용자 · 모델 · 리전 · 클라이언트 · 앱 · 에이전트) — 모달리티별 토큰, SKU별 정가 비용, 일별 JSONL'],
   };
 
   const state = {
@@ -406,11 +406,15 @@
     closeInspector();
   }
   function applyProjectInfo(info) {
-    state.hub = info.hub_project || state.hub;
-    state.spokes = info.spoke_projects || state.spokes;
+    if (!info || !info.hub_project) {
+      $('auth-subtitle').textContent = 'Google Cloud AI 통합 거버넌스 콘솔 (Hub · Spoke)';
+      return;
+    }
+    state.hub = info.hub_project;
+    state.spokes = info.spoke_projects || [];
     state.managed = info.managed_projects || [state.hub, ...state.spokes];
     $('hub-chip-id').textContent = state.hub;
-    $('spoke-chip-id').textContent = state.spokes.join(', ');
+    $('spoke-chip-id').textContent = state.spokes.join(', ') || '—';
     $('proj-hub').dataset.project = state.hub;
     $('proj-hub').textContent = `Hub · ${state.hub}`;
     $('proj-spoke').dataset.project = state.spokes[0] || '';
@@ -474,6 +478,7 @@
       try {
         const data = await apiPost('/api/auth/login', { password: pw });
         state.csrf = data.csrf_token;
+        applyProjectInfo(data);
         $('login-password').value = '';
         enterApp();
       } catch (err) {
@@ -490,6 +495,7 @@
       try {
         const data = await apiPost('/api/auth/setup', { password: pw, confirm_password: cf });
         state.csrf = data.csrf_token;
+        applyProjectInfo(data);
         enterApp();
       } catch (err) {
         $('auth-alert').textContent = err.message;
@@ -500,6 +506,9 @@
   async function onLogout() {
     try { await apiPost('/api/auth/logout', {}); } catch (_) { /* ignore */ }
     state.authenticated = false;
+    state.hub = '';
+    state.spokes = [];
+    state.managed = [];
     stopAllTrackers();
     state.loaded = {};
     state.trace.calls = [];

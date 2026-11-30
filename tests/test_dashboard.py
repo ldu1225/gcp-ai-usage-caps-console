@@ -846,5 +846,118 @@ class NoBuiltInEnvironmentTests(unittest.TestCase):
             self.assertIsNone(banned.search(path.read_text(encoding="utf-8")), str(path))
 
 
+class SecondPassSecurityHardeningTests(unittest.TestCase):
+    """Second-pass security audit regressions: XFF spoofing, HSTS, pre-auth disclosure, bounds, redirects."""
+
+    def _cloud_run_server(self):
+        td = tempfile.TemporaryDirectory()
+        cfg = DashboardConfig(
+            api_base_url="https://caps.example.com",
+            api_key="gcpai_test_" + secrets.token_hex(12),
+            hub_project="acme-ai-hub",
+            spoke_projects=("acme-team-a",),
+            host="127.0.0.1",
+            port=0,
+            session_secret=secrets.token_hex(32),
+            is_cloud_run=True,
+            base_dir=Path(td.name),
+            web_dir=DASHBOARD_DIR / "web",
+            admin_password_hash=hash_password("StrongPassword!2026"),
+            admin_password_plain=None,
+            allow_loopback_http=False,
+        )
+        srv, ctx = build_server(cfg)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return td, srv, ctx
+
+    def test_unauthenticated_status_does_not_leak_project_ids_and_emits_hsts(self) -> None:
+        td, srv, ctx = self._cloud_run_server()
+        try:
+            port = srv.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/auth/status")
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(hdrs.get("strict-transport-security"), "max-age=31536000; includeSubDomains")
+            self.assertNotIn("hub_project", body)
+            self.assertNotIn("spoke_projects", body)
+            self.assertNotIn("managed_projects", body)
+            # Login returns project info once authenticated
+            sc = [v for k, v in resp.getheaders() if k.lower() == "set-cookie"]
+            cookie = sc[0].split(";")[0]
+            payload = json.dumps({"password": "StrongPassword!2026"}).encode()
+            conn.request("POST", "/api/auth/login", body=payload, headers={
+                "Content-Type": "application/json", "Content-Length": str(len(payload)),
+                "Cookie": cookie, "X-CSRF-Token": body["csrf_token"],
+            })
+            lresp = conn.getresponse()
+            lbody = json.loads(lresp.read().decode("utf-8"))
+            self.assertEqual(lresp.status, 200)
+            self.assertEqual(lbody.get("hub_project"), "acme-ai-hub")
+            self.assertEqual(lbody.get("spoke_projects"), ["acme-team-a"])
+            # HEAD / returns 200 empty body with HSTS
+            conn.request("HEAD", "/")
+            hresp = conn.getresponse()
+            self.assertEqual(hresp.status, 200)
+            self.assertEqual(hresp.read(), b"")
+            self.assertEqual(hresp.getheader("Strict-Transport-Security"), "max-age=31536000; includeSubDomains")
+            conn.close()
+        finally:
+            srv.shutdown(); srv.server_close(); ctx.shutdown(); td.cleanup()
+
+    def test_spoofed_leftmost_xff_cannot_bypass_login_rate_limit(self) -> None:
+        td, srv, ctx = self._cloud_run_server()
+        try:
+            port = srv.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/auth/status")
+            r0 = conn.getresponse()
+            sc = [v for k, v in r0.getheaders() if k.lower() == "set-cookie"]
+            csrf = json.loads(r0.read())["csrf_token"]
+            cookie = sc[0].split(";")[0]
+            conn.close()
+            statuses = []
+            for i in range(12):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                payload = json.dumps({"password": "WrongPassword!999"}).encode()
+                c.request("POST", "/api/auth/login", body=payload, headers={
+                    "Content-Type": "application/json", "Content-Length": str(len(payload)),
+                    "Cookie": cookie, "X-CSRF-Token": csrf,
+                    "X-Forwarded-For": f"198.51.100.{i}, 203.0.113.55",
+                })
+                r = c.getresponse(); r.read()
+                statuses.append(r.status)
+                c.close()
+            self.assertIn(429, statuses, f"expected 429 after 10 attempts, got {statuses}")
+        finally:
+            srv.shutdown(); srv.server_close(); ctx.shutdown(); td.cleanup()
+
+    def test_rate_limiter_and_sessions_are_bounded(self) -> None:
+        from app.security import AuthManager, RateLimiter
+        rl = RateLimiter()
+        rl.MAX_BUCKETS = 32
+        for i in range(80):
+            rl.allow(f"192.0.2.{i}", "b", limit=5, window_seconds=60)
+        self.assertLessEqual(len(rl._buckets), 32)
+        with tempfile.TemporaryDirectory() as td:
+            am = AuthManager(session_secret="s" * 40, base_dir=Path(td), is_cloud_run=True,
+                             env_password_hash=hash_password("StrongPassword!2026"))
+            am.MAX_SESSIONS = 16
+            for _ in range(30):
+                am.create_session()
+            self.assertLessEqual(len(am._sessions), 16)
+
+    def test_upstream_client_blocks_redirects(self) -> None:
+        from app.caps_client import _NoRedirectHandler
+        import urllib.error
+        h = _NoRedirectHandler()
+        class _Req:
+            full_url = "https://caps.example.com/v1/health"
+        with self.assertRaises(urllib.error.HTTPError):
+            h.redirect_request(_Req(), None, 302, "Found", {}, "http://169.254.169.254/computeMetadata/v1/")
+
 if __name__ == "__main__":
     unittest.main()

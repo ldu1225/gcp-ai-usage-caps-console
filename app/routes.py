@@ -257,14 +257,19 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
 
         def _client_ip(self) -> str:
             if ctx.config.is_cloud_run:
+                # Google Front End appends the true caller IP as the rightmost X-Forwarded-For entry;
+                # earlier comma-separated values come from the client and cannot be trusted for rate limiting.
                 xff = self.headers.get("X-Forwarded-For", "")
-                if xff:
-                    return xff.split(",")[0].strip()
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                if parts:
+                    return parts[-1]
             return self.client_address[0]
 
         def _send_headers_common(self, *, is_api: bool) -> None:
             for k, v in SECURITY_HEADERS:
                 self.send_header(k, v)
+            if ctx.config.is_cloud_run or (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+                self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
             if is_api:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Pragma", "no-cache")
@@ -294,6 +299,8 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
         def _read_json_body(self) -> dict[str, Any]:
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
+                if (self.headers.get("Transfer-Encoding") or "").strip():
+                    raise ValidationError("Chunked transfer encoding is not supported.")
                 return {}
             try:
                 length = int(raw_len)
@@ -358,7 +365,8 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
 
         # --- Reject all HTTP methods outside GET / POST -----------------------
         def _method_not_allowed(self) -> None:
@@ -374,7 +382,13 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
         do_PATCH = _method_not_allowed
         do_TRACE = _method_not_allowed
         do_OPTIONS = _method_not_allowed
-        do_HEAD = _method_not_allowed
+
+        def do_HEAD(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path in STATIC_ASSETS:
+                self._serve_static(path)
+                return
+            self._method_not_allowed()
 
         # --- GET Routing ------------------------------------------------------
         def do_GET(self) -> None:
@@ -528,6 +542,7 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
                 return
 
             pre_csrf = ctx.auth.issue_pre_auth_csrf()
+            # Never disclose internal GCP project IDs before authentication.
             self._send_json(
                 200,
                 {
@@ -535,9 +550,6 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
                     "needs_setup": ctx.auth.needs_setup,
                     "auth_configured": ctx.auth.configured,
                     "api_configured": ctx.client.configured,
-                    "hub_project": ctx.config.hub_project,
-                    "spoke_projects": list(ctx.config.spoke_projects),
-                    "managed_projects": list(ctx.config.managed_projects),
                     "csrf_token": pre_csrf,
                 },
                 extra_headers=[
@@ -563,10 +575,18 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
             if not isinstance(password, str) or password != confirm:
                 raise ValidationError("비밀번호와 비밀번호 확인이 일치하지 않습니다.")
             ctx.auth.setup_local_password(password)
+            cookies = parse_cookies(self.headers.get("Cookie"))
+            ctx.auth.invalidate_session(cookies.get(SESSION_COOKIE_NAME))
             sid, csrf_token = ctx.auth.create_session()
             self._send_json(
                 200,
-                {"authenticated": True, "csrf_token": csrf_token},
+                {
+                    "authenticated": True,
+                    "csrf_token": csrf_token,
+                    "hub_project": ctx.config.hub_project,
+                    "spoke_projects": list(ctx.config.spoke_projects),
+                    "managed_projects": list(ctx.config.managed_projects),
+                },
                 extra_headers=[
                     ("Set-Cookie", format_cookie(SESSION_COOKIE_NAME, sid, max_age=SESSION_ABSOLUTE_SECONDS)),
                     ("Set-Cookie", format_cookie(PRE_AUTH_CSRF_COOKIE_NAME, "", max_age=0)),
@@ -584,10 +604,18 @@ def make_handler(ctx: DashboardContext) -> type[http.server.BaseHTTPRequestHandl
                 # Never log credentials even on failed attempts.
                 self._send_error_json(401, "invalid_credentials", "비밀번호가 올바르지 않습니다.")
                 return
+            cookies = parse_cookies(self.headers.get("Cookie"))
+            ctx.auth.invalidate_session(cookies.get(SESSION_COOKIE_NAME))
             sid, csrf_token = ctx.auth.create_session()
             self._send_json(
                 200,
-                {"authenticated": True, "csrf_token": csrf_token},
+                {
+                    "authenticated": True,
+                    "csrf_token": csrf_token,
+                    "hub_project": ctx.config.hub_project,
+                    "spoke_projects": list(ctx.config.spoke_projects),
+                    "managed_projects": list(ctx.config.managed_projects),
+                },
                 extra_headers=[
                     ("Set-Cookie", format_cookie(SESSION_COOKIE_NAME, sid, max_age=SESSION_ABSOLUTE_SECONDS)),
                     ("Set-Cookie", format_cookie(PRE_AUTH_CSRF_COOKIE_NAME, "", max_age=0)),

@@ -104,15 +104,29 @@ def verify_password(password: str, encoded_hash: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class RateLimiter:
+    MAX_BUCKETS = 4096
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buckets: dict[tuple[str, str], collections.deque[float]] = {}
+        self._last_prune = time.monotonic()
 
     def allow(self, client_ip: str, bucket: str, *, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - window_seconds
         key = (client_ip or "unknown", bucket)
         with self._lock:
+            if now - self._last_prune > 60 or len(self._buckets) >= self.MAX_BUCKETS:
+                self._last_prune = now
+                stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                if len(self._buckets) >= self.MAX_BUCKETS:
+                    oldest = sorted(self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[
+                        : len(self._buckets) // 4 + 1
+                    ]
+                    for k, _ in oldest:
+                        del self._buckets[k]
             dq = self._buckets.get(key)
             if dq is None:
                 dq = collections.deque()
@@ -193,12 +207,20 @@ class AuthManager:
             return False
         return verify_password(password, stored)
 
+    MAX_SESSIONS = 256
+
     def create_session(self) -> tuple[str, str]:
         now = time.time()
         sid = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(32)
         with self._lock:
             self._prune_expired_locked(now)
+            if len(self._sessions) >= self.MAX_SESSIONS:
+                oldest = sorted(self._sessions.items(), key=lambda kv: kv[1]["last_seen"])[
+                    : len(self._sessions) - self.MAX_SESSIONS + 1
+                ]
+                for k, _ in oldest:
+                    del self._sessions[k]
             self._sessions[sid] = {
                 "created_at": now,
                 "last_seen": now,
@@ -220,6 +242,12 @@ class AuthManager:
                 return None
             sess["last_seen"] = now
             return dict(sess)
+
+    def invalidate_session(self, sid: str | None) -> None:
+        if not sid:
+            return
+        with self._lock:
+            self._sessions.pop(sid, None)
 
     def invalidate_all_sessions(self) -> None:
         with self._lock:
