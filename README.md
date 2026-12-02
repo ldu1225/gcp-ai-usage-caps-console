@@ -94,6 +94,8 @@ bash deploy.sh          # REGION=asia-northeast3 SERVICE_NAME=caps-dashboard (�
 
 `CAPS_API_KEY`를 주지 않고 `CAPS_API_PROJECT`를 주면, 스크립트가 그 프로젝트 Secret Manager의 부트스트랩 관리자 키로 **고객사 Caps API에서 콘솔 전용 키를 새로 발급**해 바로 Secret Manager에 저장합니다(화면에 출력하지 않음). 발급 범위: `usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `models:write`.
 
+**Cloud Build 기본 풀이 막힌 조직**(조직 정책 `cloudbuild.allowedWorkerPools` 또는 VPC-SC): `WORKER_POOL=projects/<P>/locations/<REGION>/workerPools/<POOL>`을 함께 주면 그 비공개 풀에서 빌드합니다. 정책이 있는데 `WORKER_POOL`이 없으면 스크립트가 바로 멈추고 안내합니다. 비공개 풀은 PyPI(`pip install`)에 나갈 수 있어야 합니다.
+
 재배포 시에는 이미 배포된 콘솔이 쓰던 키(Secret Manager `caps-dashboard-api-key`)를 그대로 유지합니다. `.env`의 `CAPS_API_KEY`는 로컬 콘솔용이며 **최초 배포 때만** 사용됩니다. 키를 바꾸려면 `CAPS_API_KEY=...`를 환경 변수로 명시하거나 `ROTATE_API_KEY=1`을 사용하세요.
 
 스크립트가 하는 일:

@@ -13,6 +13,8 @@
 #   SPOKE_PROJECTS      optional, comma-separated spoke project IDs (as many as you manage)
 #   REGION              optional, default asia-northeast3 (use the region of your Caps API)
 #   SERVICE_NAME        optional, default caps-dashboard
+#   WORKER_POOL         optional, Cloud Build private pool projects/P/locations/R/workerPools/W. Required when the
+#                       organization policy cloudbuild.allowedWorkerPools blocks the default pool (or under VPC-SC)
 #
 # API key - the console needs a scoped key issued by YOUR Caps API (each customer issues its own keys):
 #   CAPS_API_KEY        an existing key (env; .env is used on the first deploy only), or
@@ -52,11 +54,16 @@ DOTENV_API_KEY="$(dotenv CAPS_API_KEY)"
 CAPS_API_KEY="${CAPS_API_KEY:-}"
 CAPS_API_PROJECT="${CAPS_API_PROJECT:-$(dotenv CAPS_API_PROJECT)}"
 CAPS_API_SERVICE="${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}"
+WORKER_POOL="${WORKER_POOL:-$(dotenv WORKER_POOL)}"
 
 : "${PROJECT_ID:?PROJECT_ID is required (the project to deploy the console to)}"
 : "${CAPS_API_BASE_URL:?CAPS_API_BASE_URL is required (URL of YOUR gcp-ai-usage-caps-api deployment)}"
 : "${HUB_PROJECT:?HUB_PROJECT is required (your hub project ID)}"
 [[ "$CAPS_API_BASE_URL" == https://* ]] || { echo "CAPS_API_BASE_URL must start with https://" >&2; exit 1; }
+if [[ -n "$WORKER_POOL" ]]; then
+  [[ "$WORKER_POOL" =~ ^projects/[^/]+/locations/[a-z0-9-]+/workerPools/[A-Za-z0-9_-]+$ ]] \
+    || { echo "WORKER_POOL must look like projects/P/locations/R/workerPools/W" >&2; exit 1; }
+fi
 SA_ID="${SERVICE_NAME}-sa"
 SA_EMAIL="${SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 G=(gcloud --project "$PROJECT_ID" --quiet)
@@ -150,6 +157,17 @@ else
 fi
 
 log "4/5 cloud run deploy $SERVICE_NAME ($REGION)"
+BUILD_POOL_FLAGS=()
+if [[ -n "$WORKER_POOL" ]]; then
+  BUILD_POOL_FLAGS=(--build-worker-pool "$WORKER_POOL")
+  log "    building in the private pool $WORKER_POOL"
+elif "${G[@]}" org-policies describe constraints/cloudbuild.allowedWorkerPools --project "$PROJECT_ID" --effective \
+    --format json 2>/dev/null | grep -q '"allowedValues"\|"deniedValues"\|"denyAll"'; then
+  # The default pool is refused here; gcloud would only report a misleading 503 after several minutes.
+  echo "Organization policy cloudbuild.allowedWorkerPools restricts Cloud Build in ${PROJECT_ID}: set" \
+       "WORKER_POOL=projects/P/locations/R/workerPools/W (an allowed private pool) and re-run." >&2
+  exit 1
+fi
 # New projects do not let Cloud Build run as the Compute Engine default service account any more
 # ("...-compute@developer.gserviceaccount.com does not have storage.objects.get access"), so the source build runs as
 # a dedicated build service account with the Cloud Run Builder role only.
@@ -166,13 +184,14 @@ deployed=0
 for attempt in 1 2 3; do
   if "${G[@]}" run deploy "$SERVICE_NAME" --source "$HERE" --region "$REGION" \
       --service-account "$SA_EMAIL" --build-service-account "projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA}" \
+      ${BUILD_POOL_FLAGS[@]+"${BUILD_POOL_FLAGS[@]}"} \
       --allow-unauthenticated \
       --cpu 1 --memory 512Mi --min-instances 0 --max-instances 3 --concurrency 40 \
       --set-env-vars "^@^CAPS_API_BASE_URL=${CAPS_API_BASE_URL}@HUB_PROJECT=${HUB_PROJECT}@SPOKE_PROJECTS=${SPOKE_PROJECTS}" \
       --set-secrets "CAPS_API_KEY=caps-dashboard-api-key:latest,DASHBOARD_SESSION_SECRET=caps-dashboard-session-secret:latest,DASHBOARD_ADMIN_PASSWORD_HASH=caps-dashboard-admin-hash:latest" >&2; then
     deployed=1; break
   fi
-  log "    deploy attempt ${attempt} failed (IAM propagation can take a minute); retrying"
+  log "    deploy attempt ${attempt} failed (IAM propagation can take a minute; under a Cloud Build worker-pool policy set WORKER_POOL); retrying"
   sleep 30
 done
 [[ "$deployed" == "1" ]] || { echo "Cloud Run deploy failed" >&2; exit 1; }
