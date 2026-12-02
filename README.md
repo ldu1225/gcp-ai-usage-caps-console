@@ -17,6 +17,9 @@
 
 ## 배포 모델 (고객사별 독립 설치)
 
+> [!TIP]
+> 처음 설치한다면 [Caps API 빠른 시작 가이드](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/quickstart.md)를 따라 하세요. 허브 프로젝트 고르기, 사전 준비, Caps API 설치, 이 콘솔 연결(§8)과 5분 동작 확인을 순서대로 안내합니다.
+
 > [!IMPORTANT]
 > 이 콘솔에는 **기본 API 주소·프로젝트 ID·API 키가 없습니다.** 공용·벤더 환경에 붙는 일은 없으며, 설정이 없으면 시작하지 않습니다.
 >
